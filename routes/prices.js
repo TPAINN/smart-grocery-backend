@@ -388,7 +388,12 @@ router.get('/search', async (req, res) => {
     const { dateScraped: window } = recentPrice();
     const isCurrent = (row) => row.dateScraped >= window.$gte && row.dateScraped <= window.$lte;
     const scored = allCandidates
-      .map(p => ({ ...p, _score: scoreMultiWord(p.name, p._terms || [normalize(rawQuery)]) }))
+      .map(p => {
+        const terms = p._terms || [normalize(rawQuery)];
+        const score = scoreMultiWord(p.name, terms);
+        const categoryMatch = typeof p.category === 'string' && terms.some((term) => scoreMatch(p.category, term) >= 80);
+        return { ...p, _score: score > 10 ? score + (categoryMatch ? 8 : 0) : score };
+      })
       .filter(p => p._score > 10)
       .sort((a, b) => b._score - a._score
         || Number(isCurrent(b)) - Number(isCurrent(a))
@@ -398,8 +403,7 @@ router.get('/search', async (req, res) => {
     const seen = new Map();
     for (const r of scored) {
       const key = `${r.name}__${r.supermarket}`;
-      const existing = seen.get(key);
-      if (!existing || r.price < existing.price) seen.set(key, r);
+      if (!seen.has(key)) seen.set(key, r);
     }
     const deduped = Array.from(seen.values()).slice(0, 40);
 
