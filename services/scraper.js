@@ -1,3 +1,5 @@
+const saveScrapeBatch = require('../lib/saveScrapeBatch');
+const offerThrough = require('../lib/offerThrough');
 const { discountPct } = require('../lib/discountPct');
 const { galaxiasOffer } = require('../lib/galaxiasOffer');
 const { historyDiscount, MIN_DAYS } = require('../lib/historyDiscount');
@@ -72,7 +74,6 @@ const MASOUTIS_URLS =[
     "https://www.masoutis.gr/categories/index/ixthuopwleio?item=2267",
 ];
 const KRITIKOS_URLS =[
-    "https://kritikos-sm.gr/offers/", "https://kritikos-sm.gr/categories/manabikh/", "https://kritikos-sm.gr/categories/fresko-kreas/", "https://kritikos-sm.gr/categories/allantika/", "https://kritikos-sm.gr/categories/turokomika/", "https://kritikos-sm.gr/categories/galaktokomika/", "https://kritikos-sm.gr/categories/eidh-psugeiou/", "https://kritikos-sm.gr/categories/katapsuxh/", "https://kritikos-sm.gr/categories/pantopwleio/", "https://kritikos-sm.gr/categories/kaba/", "https://kritikos-sm.gr/categories/proswpikh-frontida/", "https://kritikos-sm.gr/categories/brefika/", "https://kritikos-sm.gr/categories/kathariothta/", "https://kritikos-sm.gr/categories/oikiakh-xrhsh/", "https://kritikos-sm.gr/categories/pet-shop/", "https://kritikos-sm.gr/categories/biologikaleitourgika/"
 ];
 
 /*
@@ -1134,8 +1135,6 @@ async function scrapeTask({ page, data: { url, storeName } }) {
     const finalProducts = Array.from(allFound.values());
     console.log(`\n📦 [${storeName}] Βρέθηκαν ${finalProducts.length} προϊόντα → αποθήκευση...`);
 
-    savedPerStore.set(storeName, (savedPerStore.get(storeName) || 0) + finalProducts.length);
-
     if (finalProducts.length > 0) {
         const now = new Date();
         await applyHistoryDiscounts(finalProducts, storeName, now);
@@ -1172,13 +1171,15 @@ async function scrapeTask({ page, data: { url, storeName } }) {
                            kept; anything else with a discount came from the shop. */
                         discountSource: product.discountSource
                             || (discountPct(product) != null ? 'chain' : null),
+                        offerThrough: offerThrough(product.validityDate, now),
+                        validityDate: product.validityDate || null,
                         dateScraped: now,
                     },
                 },
                 upsert: true
             }
         }));
-        const result = await Product.bulkWrite(bulkOps);
+        const result = await saveScrapeBatch(Product, bulkOps, savedPerStore, storeName);
         console.log(`✅ [${storeName}] upserted=${result.upsertedCount} modified=${result.modifiedCount}`);
 
         // 📈 Record a daily price-history snapshot (one point per product/store/day).
@@ -1237,7 +1238,6 @@ async function runWebScraper(targetStore = null) {
         if (url.includes('sklavenitis.gr')) return { storeName: 'Σκλαβενίτης', url, id: 'sklavenitis' };
         if (url.includes('mymarket.gr')) return { storeName: 'MyMarket', url, id: 'mymarket' };
         if (url.includes('masoutis.gr')) return { storeName: 'Μασούτης', url, id: 'masoutis' };
-        if (url.includes('kritikos-sm.gr')) return { storeName: 'Κρητικός', url, id: 'kritikos' };
         if (url.includes('galaxias.shop')) return { storeName: 'Γαλαξίας', url, id: 'galaxias' };
         if (url.includes('market-in.gr')) return { storeName: 'Market In', url, id: 'marketin' };
         if (url.includes('lidl-hellas.gr')) return { storeName: 'Lidl', url, id: 'lidl' };
@@ -1253,6 +1253,7 @@ async function runWebScraper(targetStore = null) {
         }
     }
 
+    for (const { storeName } of storeMap) savedPerStore.set(storeName, 0);
     totalJobs = storeMap.length;
     if (totalJobs === 0) { console.log("Δεν βρέθηκαν URLs για scraping."); return; }
 

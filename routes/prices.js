@@ -1,3 +1,4 @@
+const { recentPrice, currentOffer } = require('../lib/priceWindow');
 // routes/prices.js — Smart Search Engine v3 (EN+GR, transliteration, fuzzy)
 const express = require('express');
 const router  = express.Router();
@@ -113,8 +114,9 @@ function isIrrelevantProduct(name, q, qEsc) {
 }
 
 function scoreMatch(productName, query) {
-  const name  = normalize(productName);
-  const q     = normalize(query);
+  const name = normalize(productName).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const q = normalize(query);
+  if (q === '\u03b3\u03b1\u03bb\u03b1' && !name.replace(/(^| )\u03b3\u03b1\u03bb\u03b1\u03be\u03b9\u03b1[\u03c2\u03c3]?(?= |$)/g, ' ').includes(q)) return 0;
   // Iota-canonical: η,υ→ι so phonetically identical words compare as equal
   const nameI = greekIotaCanonical(name);
   const qI    = greekIotaCanonical(q);
@@ -251,12 +253,12 @@ router.get('/browse', async (req, res) => {
     const filter = {
       price: { $gt: 0 },
       ...(store ? { supermarket: store } : {}),
-      ...(sortKey === 'discount' ? { discountPct: { $gt: 0 } } : {}),
+      ...(sortKey === 'discount' ? { discountPct: { $gt: 0, $lte: 70 }, ...currentOffer() } : {}),
     };
 
     const [items, total] = await Promise.all([
       Product.find(filter)
-        .select('name price oldPrice supermarket imageUrl pricePerUnit discountPercent discountPct discountSource dateScraped')
+        .select('name price oldPrice supermarket imageUrl pricePerUnit discountPercent discountPct discountSource dateScraped barcode ean validityDate offerThrough')
         .sort(BROWSE_SORTS[sortKey])
         .skip((page - 1) * limit)
         .limit(limit)
@@ -383,17 +385,25 @@ router.get('/search', async (req, res) => {
     }
 
     // Score and rank
+    const { dateScraped: window } = recentPrice();
+    const isCurrent = (row) => row.dateScraped >= window.$gte && row.dateScraped <= window.$lte;
     const scored = allCandidates
-      .map(p => ({ ...p, _score: scoreMultiWord(p.name, p._terms || [normalize(rawQuery)]) }))
+      .map(p => {
+        const terms = p._terms || [normalize(rawQuery)];
+        const score = scoreMultiWord(p.name, terms);
+        const categoryMatch = typeof p.category === 'string' && terms.some((term) => scoreMatch(p.category, term) >= 80);
+        return { ...p, _score: score > 10 ? score + (categoryMatch ? 8 : 0) : score };
+      })
       .filter(p => p._score > 10)
-      .sort((a, b) => b._score !== a._score ? b._score - a._score : (a.price || 0) - (b.price || 0));
+      .sort((a, b) => b._score - a._score
+        || Number(isCurrent(b)) - Number(isCurrent(a))
+        || (a.price || 0) - (b.price || 0));
 
     // Deduplicate: keep lowest price per (name, supermarket) pair
     const seen = new Map();
     for (const r of scored) {
       const key = `${r.name}__${r.supermarket}`;
-      const existing = seen.get(key);
-      if (!existing || r.price < existing.price) seen.set(key, r);
+      if (!seen.has(key)) seen.set(key, r);
     }
     const deduped = Array.from(seen.values()).slice(0, 40);
 
@@ -472,21 +482,17 @@ router.get('/autocomplete', async (req, res) => {
 // Query: ?name=<normalizedName>&store=<supermarket?>
 // Returns a time series (one point/day) plus the current price at each store.
 // When the time series is still sparse, it anchors from the product's oldPrice
-// so the chart is meaningful from day one and fills in as scrapes accumulate.
+// Daily points come from recorded snapshots.
 router.get('/history', async (req, res) => {
   try {
     const name  = (req.query.name || '').trim().toLowerCase().slice(0, 120);
-    const store = req.query.store;
+    const store = typeof req.query.store === 'string' && req.query.store !== 'Όλα' ? req.query.store : '';
     if (name.length < 2) return res.status(400).json({ message: 'Λείπει το όνομα προϊόντος.' });
 
     // Current products across stores for this item
-    const products = await Product.find({ normalizedName: name })
+    const products = await Product.find({ normalizedName: name, ...recentPrice(), ...(store ? { supermarket: store } : {}) })
       .select('name supermarket price oldPrice dateScraped imageUrl')
       .lean();
-
-    if (products.length === 0) {
-      return res.json({ name, series: [], byStore: [], current: null, old: null, min: null, max: null, changePct: null, cheapestStore: null });
-    }
 
     // Lowest current price per supermarket
     const byStoreMap = new Map();
@@ -509,33 +515,23 @@ router.get('/history', async (req, res) => {
       const cur = byDay.get(h.day);
       if (cur == null || h.price < cur) byDay.set(h.day, h.price);
     }
-    let series = [...byDay.entries()].map(([date, price]) => ({ date, price }));
+    const series = [...byDay.entries()].map(([date, price]) => ({ date, price }));
 
     const cheapest = byStore[0] || null;
-    const withOld  = products.find(p => p.oldPrice && p.oldPrice > 0);
-    const today    = new Date().toISOString().slice(0, 10);
-
-    // Anchor sparse series with real previous→current data so it's never empty
-    if (series.length < 2 && cheapest) {
-      const anchors = [];
-      if (withOld) anchors.push({ date: 'πριν', price: Number(withOld.oldPrice) });
-      anchors.push({ date: today, price: cheapest.price });
-      // Keep any single real point too
-      if (series.length === 1 && series[0].date !== today) anchors.unshift(series[0]);
-      series = anchors;
-    }
+    const previous = series.length > 1 ? series.at(-2).price : null;
 
     const prices = series.map(s => s.price);
     const min = prices.length ? Math.min(...prices) : null;
     const max = prices.length ? Math.max(...prices) : null;
     const current = cheapest ? cheapest.price : null;
-    const old = withOld ? Number(withOld.oldPrice) : null;
+    const old = store ? previous : null;
     const changePct = (old && current) ? Math.round(((current - old) / old) * 100) : null;
 
     res.json({
       name,
       series,
       byStore,
+      insufficientHistory: series.length < 2,
       current,
       old,
       min,
@@ -628,19 +624,8 @@ router.get('/top-offers', async (req, res) => {
       oldPrice: { $gt: 0 },
       $expr: { $gt: ['$oldPrice', '$price'] },
       ...storeFilter,
+      ...currentOffer(),
     };
-
-    // Extend look-back window: use newest product date as anchor, fall back to
-    // 30 days so the section always shows something even after a scrape gap.
-    const newestWithOld = await Product.findOne({ price: { $gt: 0 }, oldPrice: { $gt: 0 }, ...storeFilter })
-      .sort({ dateScraped: -1 }).select('dateScraped').lean();
-
-    if (newestWithOld?.dateScraped) {
-      // 7-day window from the most-recent discounted product (was 3, too strict)
-      matchMarkdowns.dateScraped = {
-        $gte: new Date(newestWithOld.dateScraped.getTime() - 7 * 86400000),
-      };
-    }
 
     let offers = await Product.aggregate([
       { $match: matchMarkdowns },
@@ -657,7 +642,7 @@ router.get('/top-offers', async (req, res) => {
       { $limit: limit },
       { $project: {
           name: 1, price: 1, oldPrice: 1, discount: 1, supermarket: 1,
-          imageUrl: 1, pricePerUnit: 1, validityDate: 1, is1plus1: 1, dateScraped: 1,
+          imageUrl: 1, pricePerUnit: 1, validityDate: 1, offerThrough: 1, discountSource: 1, is1plus1: 1, dateScraped: 1,
       } },
     ]);
 
@@ -667,16 +652,12 @@ router.get('/top-offers', async (req, res) => {
         price: { $gt: 0 },
         $or: [{ isOnSale: true }, { is1plus1: true }, { discountPercent: { $exists: true, $ne: null } }],
         ...storeFilter,
+        ...currentOffer(),
       };
-      const newest2 = await Product.findOne(fallbackMatch).sort({ dateScraped: -1 }).select('dateScraped').lean();
-      if (newest2?.dateScraped) {
-        fallbackMatch.dateScraped = { $gte: new Date(newest2.dateScraped.getTime() - 14 * 86400000) };
-      }
-
       offers = await Product.find(fallbackMatch)
         .sort({ dateScraped: -1, price: 1 })
         .limit(limit)
-        .select('name price oldPrice supermarket imageUrl pricePerUnit discountPercent is1plus1 isOnSale dateScraped')
+        .select('name price oldPrice supermarket imageUrl pricePerUnit discountPercent is1plus1 isOnSale dateScraped discountSource validityDate offerThrough')
         .lean()
         .then(docs => docs.map(d => ({
           ...d,

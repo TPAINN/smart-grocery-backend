@@ -8,6 +8,7 @@ const productSchema = new mongoose.Schema({
   price: { type: Number, required: true },
   oldPrice: { type: Number, default: null },
   pricePerUnit: { type: String, default: null }, // ΝΕΟ: Π.χ. "2,98€/κιλό"
+  offerThrough: { type: String, default: null },
   validityDate: { type: String, default: null }, // ΝΕΟ: Π.χ. "από 26.02. - 04.03."
   isOnSale: { type: Boolean, default: false },
   is1plus1: { type: Boolean, default: false },
