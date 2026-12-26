@@ -5,18 +5,11 @@ const { galaxiasOffer } = require('../lib/galaxiasOffer');
 const { historyDiscount, MIN_DAYS } = require('../lib/historyDiscount');
 const { priceSanity } = require('../lib/priceSanity');
 
-/* "€1,10" / "1,10 €" / "1.10" -> 1.1. Greek prices use the comma as the decimal
-   separator, so a plain parseFloat stops at the comma and returns 1. */
-function parseEuroText(text) {
-    if (text == null) return null;
-    const m = /(\d+(?:[.,]\d+)?)/.exec(String(text));
-    if (!m) return null;
-    const n = parseFloat(m[1].replace(',', '.'));
-    return Number.isFinite(n) ? n : null;
-}
 // services/scraper.js
 require('dotenv').config();
 const Product = require('../models/Product');
+const { abProduct, supersededNames } = require('../lib/abProduct.js');
+const { mymarketPrices } = require('../lib/mymarketPrices.js');
 const fs = require('fs');
 const path = require('path');
 const puppeteer = require('puppeteer-extra');
@@ -73,8 +66,8 @@ const MASOUTIS_URLS =[
     "https://www.masoutis.gr/categories/index/paixnidia?item=1785",
     "https://www.masoutis.gr/categories/index/ixthuopwleio?item=2267",
 ];
-const KRITIKOS_URLS =[
-];
+/* Κρητικός has no pages here: since November 2026 kritikos-sm.gr answers with a
+   redirect to masoutis.gr. Its reader stays below for the day that changes. */
 
 /*
  * Category ids verified against the live tree on 2026-08-30 via
@@ -176,7 +169,7 @@ const STORE_CONFIGS = {
         promo: '[class*="ProductListItem_badge"]',
         img: 'img[class*="ProductListItem_productImage"], [class*="ProductListItem"] img'
     },
-    'MyMarket': { card: 'article.product--teaser', name: '.line-clamp-2', oldPrice: '.diagonal-line', promo: '.product-note-tag, [class*="badge-promo"], [class*="offer-label"]', nextBtn: 'a[rel="next"]', img: '.teaser-image-container img, picture img, img[loading="lazy"]' },
+    'MyMarket': { card: 'article.product--teaser', name: '.line-clamp-2', nextBtn: 'a[rel="next"]', img: '.teaser-image-container img, picture img, img[loading="lazy"]' },
     /* `.pStartPrice` is dead markup: measured 0 of 100 cards on both a normal
        category and their own offers page, while `.price` is 100 of 100. Prices
        only kept working because the generic reader falls back to
@@ -453,7 +446,11 @@ const extractDataInBrowser = (storeName, config) => {
         if (name && priceNum && priceNum > 0) {
             name = name.replace(/(το τεμάχιο|το τεμαχιο|συσκευασία|συσκευασια)/gi, '').trim();
             const normalizedName = name.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-            products.push({ name, normalizedName, supermarket: storeName, price: priceNum, oldPrice: oldPriceNum, isOnSale: isSale, is1plus1: is1plus1, imageUrl: imgUrl, validityDate, discountPercent });
+            const printed = storeName === 'MyMarket' ? {
+                note: (card.querySelector('.teaser-offer-note')?.textContent || '').trim(),
+                labels: [...card.querySelectorAll('.measure-label-wrapper')].map((w) => [w.children[0]?.textContent || '', w.children[1]?.textContent || '']),
+            } : undefined;
+            products.push({ printed, name, normalizedName, supermarket: storeName, price: priceNum, oldPrice: oldPriceNum, isOnSale: isSale, is1plus1: is1plus1, imageUrl: imgUrl, validityDate, discountPercent });
         }
     });
     
@@ -526,7 +523,11 @@ async function scrapeAB(page, storeName, config, allFound, categoryUrl) {
         const ext = encodeURIComponent(JSON.stringify({ persistedQuery: { version: 1, sha256Hash: abPersistedHash } }));
         const url = `https://www.ab.gr/api/v1/?operationName=GetCategoryProductSearch&variables=${vars}&extensions=${ext}`;
         const { data } = await axios.get(url, {
-            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Referer': categoryUrl },
+            /* Since November 2026 the endpoint answers 400 without the operation's
+               name in a header. Every category then fell back to scrolling, which
+               reaches a third of the shelf: the rest kept its November prices
+               while the chain looked fresh. */
+            headers: { 'X-Apollo-Operation-Name': 'GetCategoryProductSearch', 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Referer': categoryUrl },
             timeout: 15000,
         });
         /* A rejected persisted query comes back as HTTP 200 with an `errors`
@@ -566,71 +567,32 @@ async function scrapeAB(page, storeName, config, allFound, categoryUrl) {
         console.log(`  AB [${categoryCode}]: ${totalResults} products across ${totalPages} pages`);
 
         const processProducts = (products) => {
-            (products || []).forEach(p => {
-                try {
-                    const name = (p.name || '').trim();
-                    if (!name) return;
-
-                    /*
-                     * ΑΒ inverts the usual shape, and reading it the obvious way
-                     * stored the wrong price for every product on offer.
-                     *
-                     * `price.value` is the SHELF price, not what you pay.
-                     * `price.discountedPriceFormatted` is what you pay, and it
-                     * is always present — equal to the shelf price when there is
-                     * no offer, lower when there is. `price.wasPrice` is null on
-                     * every product, so the old code, which keyed off it, found
-                     * no discount anywhere in a 12,000-product catalogue.
-                     *
-                     * Measured over 240 products across five categories: 237
-                     * equal, 3 with a real cut, none missing the field. On each
-                     * of those three the computed percentage matched the
-                     * promotion's own title exactly (20%, 20%, 25%).
-                     */
-                    const listPrice = parseFloat(p.price?.value) || 0;
-                    const paid = parseEuroText(p.price?.discountedPriceFormatted);
-                    const onOffer = paid != null && listPrice > 0 && paid < listPrice - 0.001;
-
-                    const priceNum = onOffer ? paid : listPrice;
-                    if (!priceNum) return;
-                    const oldPriceNum = onOffer ? listPrice : null;
-
-                    /* The promotion states its own percentage ("Κέρδος 20%").
-                       Preferred over arithmetic because it is what the shelf
-                       label says; discountPct falls back to the arithmetic. */
-                    let discountPercent = null;
-                    if (onOffer) {
-                        const promoText = (p.potentialPromotions || [])
-                            .map(x => x && (x.title || x.description) || '').find(t => /\d+\s*%/.test(t));
-                        discountPercent = promoText || null;
-                    }
-
-                    const isSale = onOffer || !!(p.price?.showStrikethroughPrice);
-
-                    let imgUrl = null;
-                    const rawImg = p.images?.[0]?.url || p.image || '';
-                    if (rawImg) imgUrl = rawImg.startsWith('http') ? rawImg : AB_IMG_BASE + rawImg;
-
-                    const normalizedName = name.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
-                    if (!allFound.has(normalizedName)) {
-                        allFound.set(normalizedName, { name, normalizedName, supermarket: storeName, price: priceNum, oldPrice: oldPriceNum, isOnSale: isSale, is1plus1: false, imageUrl: imgUrl, discountPercent });
-                    }
-                } catch(e) {}
-            });
+            for (const p of products || []) {
+                const row = abProduct(p, storeName, AB_IMG_BASE);
+                if (row && !allFound.has(row.normalizedName)) allFound.set(row.normalizedName, row);
+            }
         };
 
         processProducts(first?.data?.categoryProductSearch?.products);
 
-        // Fetch remaining pages in parallel (max 3 at a time)
+        /* Three pages at a time. A page that fails is asked for once more and
+           counted if it fails again: twenty products must not vanish quietly. */
+        const lost = [];
         for (let i = 1; i < totalPages; i += 3) {
-            const batch = [];
-            for (let j = i; j < Math.min(i + 3, totalPages); j++) batch.push(fetchPage(j));
-            const results = await Promise.allSettled(batch);
-            results.forEach(r => { if (r.status === 'fulfilled') processProducts(r.value?.data?.categoryProductSearch?.products); });
+            const wanted = Array.from({ length: Math.min(3, totalPages - i) }, (_, k) => i + k);
+            await Promise.all(wanted.map(async (n) => {
+                const data = await fetchPage(n).catch(() => sleep(1500).then(() => fetchPage(n))).catch(() => null);
+                if (data) processProducts(data?.data?.categoryProductSearch?.products); else lost.push(n);
+            }));
+        }
+        if (lost.length) {
+            console.warn(`  ⚠️ AB [${categoryCode}]: ${lost.length} of ${totalPages} pages did not answer`);
+            if (lost.length > totalPages / 4) degradedStores.add(storeName);
         }
     } catch(e) {
         console.log(`⚠️ AB API error for category ${categoryCode}: ${e.message}. Falling back to Puppeteer...`);
-        // Fallback: try Puppeteer if API fails
+        // Fallback: try Puppeteer if API fails. It sees part of the shelf, so the run says so.
+        degradedStores.add(storeName);
         try { await page.waitForSelector(config.card, { timeout: 20000 }); } catch(e2) {}
         let fails2 = 0;
         while (fails2 < 8) {
@@ -813,7 +775,11 @@ async function scrapeMyMarket(page, storeName, config, allFound) {
 
         const products = await page.evaluate(extractDataInBrowser, storeName, config);
         let addedNew = false;
-        products.forEach(p => { if (!allFound.has(p.normalizedName)) { allFound.set(p.normalizedName, p); addedNew = true; } });
+        for (const { printed, ...p } of products) {
+            if (allFound.has(p.normalizedName)) continue;
+            allFound.set(p.normalizedName, { ...p, ...mymarketPrices(printed, p.price) });
+            addedNew = true;
+        }
         if (addedNew) fails = 0; else fails++;
 
         const hasNext = await page.evaluate((sel) => {
@@ -1160,7 +1126,7 @@ async function scrapeTask({ page, data: { url, storeName } }) {
         /* Computed here, at the single point every chain's products pass
            through, so no extractor can forget it and no reader has to re-derive
            a number from the badge text. */
-        const bulkOps = checked.map(product => ({
+        const bulkOps = checked.map(({ unbranded, ...product }) => ({
             updateOne: {
                 filter: { normalizedName: product.normalizedName, supermarket: product.supermarket },
                 update: {
@@ -1173,6 +1139,8 @@ async function scrapeTask({ page, data: { url, storeName } }) {
                             || (discountPct(product) != null ? 'chain' : null),
                         offerThrough: offerThrough(product.validityDate, now),
                         validityDate: product.validityDate || null,
+                        /* Written every time, so yesterday's never sits beside today's price. */
+                        pricePerUnit: product.pricePerUnit || null,
                         dateScraped: now,
                     },
                 },
@@ -1181,6 +1149,13 @@ async function scrapeTask({ page, data: { url, storeName } }) {
         }));
         const result = await saveScrapeBatch(Product, bulkOps, savedPerStore, storeName);
         console.log(`✅ [${storeName}] upserted=${result.upsertedCount} modified=${result.modifiedCount}`);
+
+        /* Only what this batch has just saved again under a fuller name. */
+        const replaced = supersededNames(checked);
+        if (replaced.length) {
+            const { deletedCount } = await Product.deleteMany({ supermarket: storeName, normalizedName: { $in: replaced } });
+            if (deletedCount) console.log(`🏷️  [${storeName}] ${deletedCount} records replaced by the same product with its brand`);
+        }
 
         // 📈 Record a daily price-history snapshot (one point per product/store/day).
         // Best-effort: never let history bookkeeping break a successful scrape.
@@ -1223,13 +1198,17 @@ async function scrapeTask({ page, data: { url, storeName } }) {
    as a green one hiding a month-old shelf. */
 const savedPerStore = new Map();
 
+/* Chains whose main source failed and were read through a poorer one. */
+const degradedStores = new Set();
+
 async function runWebScraper(targetStore = null) {
     savedPerStore.clear();
+    degradedStores.clear();
     console.log(`\n🥷 ENTERPRISE STEALTH CLUSTER INITIATED.`);
     globalIsScraping = true; // Ξεκίνησε!
     completedJobs = 0;
 
-    let urlsToScrape = [ ...SKLAVENITIS_URLS, ...MYMARKET_URLS, ...MASOUTIS_URLS, ...KRITIKOS_URLS, ...GALAXIAS_URLS, ...MARKET_IN_URLS, ...LIDL_URLS, ...AB_URLS ];
+    let urlsToScrape = [ ...SKLAVENITIS_URLS, ...MYMARKET_URLS, ...MASOUTIS_URLS, ...GALAXIAS_URLS, ...MARKET_IN_URLS, ...LIDL_URLS, ...AB_URLS ];
 
     // AB URLs are hardcoded in AB_URLS constant — no category_links.json needed
 
@@ -1346,4 +1325,4 @@ async function runWebScraper(targetStore = null) {
 // 🟢 Το API για να βλέπει το Frontend αν τρέχει το Scraper
 const getScrapingStatus = () => { return globalIsScraping; };
 
-module.exports = { runWebScraper, getScrapingStatus, savedPerStore };
+module.exports = { runWebScraper, getScrapingStatus, savedPerStore, degradedStores };

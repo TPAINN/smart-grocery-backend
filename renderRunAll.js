@@ -24,7 +24,7 @@ const dns = require('node:dns/promises');
 dns.setServers(['1.1.1.1', '1.0.0.1', '8.8.8.8']);
 
 const mongoose = require('mongoose');
-const { runWebScraper, savedPerStore } = require('./services/scraper');
+const { runWebScraper, savedPerStore, degradedStores } = require('./services/scraper');
 const { delistedPlan, unsellableIds } = require('./lib/catalogueSweep.js');
 
 // ─── Set scraper profile (respect env var so GitHub Actions can pass 'github') ──
@@ -179,14 +179,10 @@ async function sweepCatalogue() {
            A chain that saves nothing means its site changed and the app is now
            serving that chain's prices from whenever it last worked — that is a
            failed run, and it should look like one. */
-        const empty = tally.filter(([, n]) => n === 0).map(([store]) => store);
-        if (empty.length) {
-            log.err(`Chains that saved nothing: ${empty.join(', ')}`);
-            log.err('Their prices in the app are now stale. Failing the run so this is visible.');
-            await shutdown(1);
-        }
-
-        /* Housekeeping, only after a run that proved itself above.
+        /* Housekeeping, before the verdict on the run. It used to wait for a run
+         * in which every chain answered, so one shop's site being down for weeks
+         * kept the delisted products of all the others on the page. The sweep
+         * already refuses any chain it has not seen for two days.
          *
          * Two ways a stored product stops being true, and neither heals on its
          * own. A price this scraper would refuse to write today survives if it
@@ -204,6 +200,18 @@ async function sweepCatalogue() {
             await sweepCatalogue();
         } catch (err) {
             log.err(`Catalogue sweep failed: ${err.message}`);
+        }
+
+        const empty = tally.filter(([, n]) => n === 0).map(([store]) => store);
+        if (empty.length) {
+            log.err(`Chains that saved nothing: ${empty.join(', ')}`);
+            log.err('Their prices in the app are now stale. Failing the run so this is visible.');
+            await shutdown(1);
+        }
+        if (degradedStores.size) {
+            log.err(`Chains read only in part: ${[...degradedStores].join(', ')}`);
+            log.err('Their main source refused us, so most of their prices were not refreshed. Failing the run so this is visible.');
+            await shutdown(1);
         }
 
         log.ok(`All stores scraped successfully in ${elapsed} min.`);

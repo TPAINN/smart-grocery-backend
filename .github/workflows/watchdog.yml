@@ -44,8 +44,10 @@ jobs:
         run: |
           stats=$(curl -fsS --retry 3 --max-time 30 https://kalathaki.vercel.app/api/stats)
           echo "$stats" | jq -r '.byChain[] | "\(.chain)\t\(.count)\t\(.newest)"'
-          stale=$(echo "$stats" | jq -r --argjson now "$(date +%s)" --argjson max "$MAX_AGE_HOURS" \
-            '[.byChain[] | select(((.newest // "1970-01-01T00:00:00Z") | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) < ($now - $max*3600)) | .chain] | join(", ")')
+          # Κρητικός has no e-shop of its own any more (it redirects to Μασούτης):
+          # counting it restarted the scraper every single day for nothing.
+          stale=$(echo "$stats" | jq -r --arg closed 'Κρητικός' --argjson now "$(date +%s)" --argjson max "$MAX_AGE_HOURS" \
+            '[.byChain[] | select(.chain != $closed) | select(((.newest // "1970-01-01T00:00:00Z") | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) < ($now - $max*3600)) | .chain] | join(", ")')
           if [ -n "$stale" ]; then
             echo "::error::Stale prices (older than $MAX_AGE_HOURS h): $stale. Restarting the scraper."
             gh workflow run daily-scraper.yml --repo "$REPO"
